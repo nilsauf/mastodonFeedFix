@@ -1,63 +1,59 @@
 <?php
 class MastodonFeedFix extends Plugin {
 
-	private $api_instance = "/api/v2/instance";
-	private $source_url = "https://github.com/mastodon/mastodon";
-	private $maxTitleLength = 47;
-	private $host;
-	private $hostNames;
+	private const TITLE_TEXT_LENGTH = 47;
 
 	function about() {
 		return array(
 			0.1,
-			"A plugin to render the articles of the mastodon rss feed correctly",
+			"Fills missing titles in Mastodon RSS feeds",
 			"nilsauf"
 		);
 	}
 
 	function init($host) {
-		$this->host = $host;
-		$this->hostNames = array();
-		$host->add_hook($host::HOOK_RENDER_ARTICLE, $this);
+		$host->add_hook($host::HOOK_FEED_FETCHED, $this);
 	}
 
-	private function get_api_instance_url($scheme, $hostname) {
-		return $scheme . "://" . $hostname . $this->api_instance;
-	}
-
-	private function is_from_mastodon($article) {
-		$url = $article["link"];
-		$url_info = parse_url($url);
-		$hostname = $url_info["host"];
-
-		if(array_key_exists($hostname, $this->hostNames)) {
-			return $this->hostNames[$hostname];
+	function hook_feed_fetched($feed_data, $fetch_url, $owner_uid, $feed) {
+		$document = new DOMDocument();
+		if ($feed_data === "" || !$document->loadXML($feed_data, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING)
+			|| $document->doctype !== null) {
+			return $feed_data;
 		}
 
-		$scheme = $url_info["scheme"];
-		$api_instance_url = $this->get_api_instance_url($scheme, $hostname);
-
-		$api_info = file_get_contents($api_instance_url);
-		$instance_info = json_decode($api_info);
-
-		$this->hostNames[$hostname] = $instance_info->source_url == $this->source_url;
-
-		return $this->hostNames[$hostname];
-	}
-
-  
-	function hook_render_article($article) {
-		if($this->is_from_mastodon($article)) {
-			$newTitle = mb_substr($article["content"], 0, $this->maxTitleLength);
-			$article["title"] = $newTitle . "...";
+		$xpath = new DOMXPath($document);
+		$generator = $xpath->evaluate("normalize-space(/rss/channel/generator)");
+		if (!preg_match('/^Mastodon(?: v\d\S*)?$/i', $generator)) {
+			return $feed_data;
 		}
 
-		return $article;
+		$changed = false;
+		foreach ($xpath->query("/rss/channel/item[not(title[normalize-space()])]") as $item) {
+			$description = $xpath->evaluate("string(description)", $item);
+			$text = $this->description_text($description);
+			if ($text === "") {
+				continue;
+			}
+
+			$title = $xpath->query("title", $item)->item(0);
+			if ($title === null) {
+				$title = $item->appendChild($document->createElement("title"));
+			}
+			$title->textContent = mb_substr($text, 0, self::TITLE_TEXT_LENGTH, "UTF-8") . "...";
+			$changed = true;
+		}
+
+		return $changed ? ($document->saveXML() ?: $feed_data) : $feed_data;
+	}
+
+	private function description_text($description) {
+		$description = preg_replace('~<br\b[^>]*>|</(?:p|div|li)\s*>~i', ' ', $description);
+		$text = html_entity_decode(strip_tags($description), ENT_QUOTES | ENT_HTML5, "UTF-8");
+		return trim(preg_replace('/[\s\p{Z}]+/u', ' ', $text));
 	}
 
 	function api_version() {
 		return 2;
 	}
-
 }
-?>
